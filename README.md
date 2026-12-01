@@ -17,7 +17,10 @@ Steamlit run app.py
 Streamlit application that will contain all of the program logic. Streamlit is selected to simplify the task of creating the UI and putting more emphasis on the data processing
 
 ## data_loader.py
-A file containing the logic the project will need to take data from a user
+Contains the logic the project will need to take data from a user
+
+## portfolio_input.py
+Uses the stocks from the CSV to give the user the ability to produce a set of stocks from the 
 
 
 
