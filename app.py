@@ -546,7 +546,7 @@ st.divider()
 st.header("Features and Labels")
 
 st.write(
-    f"Each row is one stock on one day. Features use only data up to that "
+    f"Each row is one stock on one day. Features use only data strictly before that "
     f"day. The label is the **continuous forward return** over the next "
     f"{int(horizon)} trading days: "
     f"`Close[t+{int(horizon)}] / Close[t] - 1`."
@@ -815,4 +815,512 @@ if "training_result" in st.session_state:
     )
 else:
     st.info("Click **Train neural network** to train and see the loss curves.")
-    
+
+
+
+# ---------------------------------------------------------------------
+# Model comparison and LLM sentiment
+# ---------------------------------------------------------------------
+
+import os
+from model_comparison import compare_models
+from sentiment import analyze_sentiment
+from sentiment_model import compare_sentiment, predict_with_sentiment
+if (
+    "training_result" in st.session_state
+    and st.session_state.get("training_settings")
+    == training_settings
+):
+    llm_enabled = st.sidebar.checkbox(
+        "Enable LLM", value=False
+    )
+
+    news_signature = (
+        hashlib.sha256(
+            uploaded_news.getvalue()
+        ).hexdigest()
+        if uploaded_news is not None else None
+    )
+
+    result_key = (
+        training_settings,
+        id(st.session_state["training_result"]),
+        news_signature,
+        llm_enabled
+    )
+
+    st.divider()
+    st.header("Model Comparison")
+
+    st.write(
+        "Evaluate all models on the same held-out test set."
+    )
+
+    if llm_enabled:
+        st.caption(
+            "Live sentiment evaluation may use paid API requests."
+        )
+
+    if st.button("Compare models", width="stretch"):
+        with st.spinner("Evaluating models..."):
+            comparison = compare_models(
+                st.session_state["split"],
+                st.session_state["scaler"],
+                st.session_state["training_result"],
+                random_seed=int(random_seed)
+            )
+
+            try:
+                extra, has_signal, sentiment_model_bundle = compare_sentiment(
+                    st.session_state["split"],
+                    st.session_state["scaler"],
+                    st.session_state["training_result"],
+                    st.session_state.get("news"),
+                    llm_enabled,
+                    random_seed=int(random_seed)
+                )
+
+                comparison = pd.concat(
+                    [comparison, extra],
+                    ignore_index=True
+                )
+
+                comparison["Difference from Baseline (pp)"] = (
+                    (
+                        comparison["Test Direction Accuracy"]
+                        - comparison.iloc[0]["Test Direction Accuracy"]
+                    ) * 100
+                ).round(2)
+
+                st.session_state["comparison_bundle"] = (
+                    result_key, comparison, has_signal, sentiment_model_bundle
+                )
+
+            except ValueError as error:
+                st.error(str(error))
+
+    saved = st.session_state.get("comparison_bundle")
+
+    if saved is not None and saved[0] == result_key:
+        st.dataframe(
+            saved[1],
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "Test Direction Accuracy":
+                    st.column_config.NumberColumn(
+                        format="percent"
+                    )
+            }
+        )
+
+        if not saved[2]:
+            st.info(
+                "No varying sentiment signal was available "
+                "in training. The seventh feature is neutral."
+            )
+
+        st.caption(
+            "The zeroed-sentiment row tests the same "
+            "seven-feature network with neutral sentiment."
+        )
+
+    st.divider()
+    st.header("LLM Sentiment Analysis")
+
+    st.write(
+        "Scores range from -1 (negative) "
+        "to +1 (positive)."
+    )
+
+    if not llm_enabled or not os.getenv("OPENAI_API_KEY"):
+        st.info(
+            "Offline mode: sentiment scores default to zero."
+        )
+
+    if st.button("Analyze sentiment", width="stretch"):
+        with st.spinner("Analyzing headlines..."):
+            sentiment_results = analyze_sentiment(
+                st.session_state["latest_predictions"],
+                st.session_state.get("news"),
+                enabled=llm_enabled
+            )
+
+            st.session_state["sentiment_bundle"] = (
+                result_key, sentiment_results
+            )
+
+    saved_sentiment = st.session_state.get(
+        "sentiment_bundle"
+    )
+
+    if (
+        saved_sentiment is not None
+        and saved_sentiment[0] == result_key
+    ):
+        st.session_state["sentiment_results"] = (
+            saved_sentiment[1]
+        )
+
+        st.dataframe(
+            saved_sentiment[1],
+            hide_index=True,
+            width="stretch"
+        )
+
+        st.caption(
+            "Only headlines published before the "
+            "prediction date are used."
+        )
+    else:
+        st.session_state.pop("sentiment_results", None)
+
+
+# ---------------------------------------------------------------------
+# Ranking and portfolio allocation
+# ---------------------------------------------------------------------
+
+from ranking import rank_and_allocate
+
+if (
+    "latest_predictions" in st.session_state
+    and st.session_state.get("training_settings")
+    == training_settings
+):
+    st.divider()
+    st.header("Stock Ranking and Portfolio Allocation")
+
+    top_n = st.sidebar.number_input(
+        "Number of stocks to pick",
+        min_value=1,
+        max_value=len(st.session_state["latest_predictions"]),
+        value=min(
+            3, len(st.session_state["latest_predictions"])
+        ),
+        step=1
+    )
+
+    sentiment_weight = st.sidebar.slider(
+        "Sentiment weight",
+        min_value=0.0,
+        max_value=0.10,
+        value=0.02,
+        step=0.005
+    )
+
+    trading_fee = st.sidebar.number_input(
+        "Trading fee ($)",
+        min_value=0.0,
+        value=5.0,
+        step=0.50
+    )
+
+    if "sentiment_results" not in st.session_state:
+        st.info("Analyze sentiment before building the portfolio.")
+
+    elif "current_portfolio" not in st.session_state:
+        st.info("Save your current portfolio first.")
+
+    else:
+        try:
+            predictions_for_ranking = (
+                st.session_state["latest_predictions"].copy()
+            )
+
+            if (
+                llm_enabled
+                and saved is not None
+                and saved[0] == result_key
+                and len(saved) == 4
+                and saved[2]
+            ):
+                enhanced = predict_with_sentiment(
+                    latest_rows(st.session_state["features"]),
+                    st.session_state["scaler"],
+                    st.session_state["sentiment_results"],
+                    saved[3]
+                )
+
+                predictions_for_ranking["Predicted Return"] = (
+                    predictions_for_ranking["Symbol"].map(enhanced)
+                )
+
+                st.caption(
+                    "Ranking uses the sentiment-enhanced neural network."
+                )
+            else:
+                st.caption(
+                    "Ranking uses the price-only neural network."
+                )
+
+            ranked, goal, summary = rank_and_allocate(
+                predictions_for_ranking,
+                st.session_state["sentiment_results"],
+                st.session_state["current_portfolio"],
+                st.session_state["available_cash"],
+                trading_fee,
+                top_n,
+                sentiment_weight
+            )
+
+            st.session_state["ranked_stocks"] = ranked
+            st.session_state["goal_portfolio"] = goal
+            st.session_state["allocation_summary"] = summary
+
+            st.write(
+                "Final score = predicted return "
+                "+ sentiment weight × sentiment score."
+            )
+
+            st.subheader("Full Stock Ranking")
+
+            st.dataframe(
+                ranked[[
+                    "Rank",
+                    "Symbol",
+                    "Predicted Return",
+                    "Sentiment Score",
+                    "Final Score",
+                    "Close",
+                    "Reason"
+                ]],
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "Predicted Return":
+                        st.column_config.NumberColumn(
+                            format="percent"
+                        ),
+                    "Final Score":
+                        st.column_config.NumberColumn(
+                            format="%.4f"
+                        ),
+                    "Close":
+                        st.column_config.NumberColumn(
+                            format="$%.2f"
+                        )
+                }
+            )
+
+            st.subheader("Goal Portfolio")
+
+            st.dataframe(
+                goal[[
+                    "Symbol", "Close", "Shares", "Cost"
+                ]],
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "Close":
+                        st.column_config.NumberColumn(
+                            format="$%.2f"
+                        ),
+                    "Cost":
+                        st.column_config.NumberColumn(
+                            format="$%.2f"
+                        )
+                }
+            )
+
+            c1, c2, c3, c4 = st.columns(4)
+
+            c1.metric(
+                "Starting Value",
+                f"${summary['starting_value']:,.2f}"
+            )
+
+            c2.metric(
+                "Goal Holdings",
+                f"${summary['goal_value']:,.2f}"
+            )
+
+            c3.metric(
+                "Estimated Fees",
+                f"${summary['estimated_fees']:,.2f}"
+            )
+
+            c4.metric(
+                "Estimated Cash Left",
+                f"${summary['remaining_cash']:,.2f}"
+            )
+
+            st.caption(
+                "Equal-dollar allocation with whole shares "
+                "and a conservative trading-fee budget."
+            )
+
+        except ValueError as error:
+            st.error(str(error))
+
+
+
+
+# ---------------------------------------------------------------------
+# Assignment 1 trade planner
+# ---------------------------------------------------------------------
+
+from trade_planner import plan_trades
+
+if "ranked" in locals() and "goal" in locals():
+    st.divider()
+    st.header("Trade Planner")
+
+    st.write(
+        "Use A* search to reach the goal portfolio "
+        "while minimizing trading fees."
+    )
+
+    st.caption(
+        "Allowed trade sizes: 1, 10, and 100 shares. "
+        "Cash must remain nonnegative."
+    )
+
+    current = st.session_state["current_portfolio"]
+    cash = st.session_state["available_cash"]
+
+    plan_key = (
+        result_key,
+        current.to_json(),
+        goal.to_json(),
+        ranked[["Symbol", "Close"]].to_json(),
+        cash,
+        trading_fee
+    )
+
+    if st.button(
+        "Find optimal trade plan",
+        type="primary",
+        width="stretch"
+    ):
+        with st.spinner("Searching for legal trades..."):
+            st.session_state.pop("trade_bundle", None)
+
+            try:
+                trades, final_cash, expanded = plan_trades(
+                    current,
+                    goal,
+                    ranked,
+                    cash,
+                    trading_fee
+                )
+
+                st.session_state["trade_bundle"] = (
+                    plan_key,
+                    trades,
+                    final_cash,
+                    expanded
+                )
+
+            except ValueError as error:
+                st.error(str(error))
+
+    saved_plan = st.session_state.get("trade_bundle")
+
+    if saved_plan is not None and saved_plan[0] == plan_key:
+        _, trades, final_cash, expanded = saved_plan
+
+        st.success(
+            "A* search successfully reached the goal portfolio."
+        )
+
+        st.subheader("Optimal Trade Sequence")
+
+        st.dataframe(
+            trades,
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "Price": st.column_config.NumberColumn(
+                    format="$%.2f"
+                ),
+                "Fee": st.column_config.NumberColumn(
+                    format="$%.2f"
+                ),
+                "Cash After": st.column_config.NumberColumn(
+                    format="$%.2f"
+                )
+            }
+        )
+
+        total_fees = trades["Fee"].sum()
+
+        c1, c2, c3, c4 = st.columns(4)
+
+        c1.metric("Total Trades", len(trades))
+
+        c2.metric(
+            "Total Fees",
+            f"${total_fees:,.2f}"
+        )
+
+        c3.metric(
+            "Final Cash",
+            f"${final_cash:,.2f}"
+        )
+
+        c4.metric("Expanded Nodes", expanded)
+
+        st.subheader("Final Portfolio")
+
+        st.dataframe(
+            goal[["Symbol", "Shares", "Close"]],
+            hide_index=True,
+            width="stretch"
+        )
+
+
+
+
+# ---------------------------------------------------------------------
+# Written explanation
+# ---------------------------------------------------------------------
+
+from explanation import build_explanation, generate_explanation
+
+if (
+    "saved_plan" in locals()
+    and saved_plan is not None
+    and saved_plan[0] == plan_key
+):
+    st.divider()
+    st.header("Written Plan Explanation")
+
+    offline_text, prompt = build_explanation(
+        trades,
+        goal,
+        cash,
+        final_cash
+    )
+
+    if st.button(
+        "Generate explanation",
+        width="stretch"
+    ):
+        with st.spinner("Generating explanation..."):
+            explanation_text, explanation_mode = (
+                generate_explanation(
+                    prompt,
+                    offline_text,
+                    enabled=llm_enabled
+                )
+            )
+
+            st.session_state["explanation_bundle"] = (
+                plan_key,
+                explanation_text,
+                explanation_mode
+            )
+
+    saved_explanation = st.session_state.get(
+        "explanation_bundle"
+    )
+
+    if (
+        saved_explanation is not None
+        and saved_explanation[0] == plan_key
+    ):
+        st.caption(saved_explanation[2])
+        st.write(saved_explanation[1])
+
+        with st.expander("View raw LLM prompt"):
+            st.code(prompt, language="text")
