@@ -2,12 +2,12 @@ import numpy as np
 import pandas as pd
 
 FEATURE_COLUMNS = [
-    "Return 1d",
     "Return 5d",
     "Return 20d",
-    "Volatility 20d",
-    "Price vs MA 20d",
+    "Price vs MA 50d",
+    "MA 20d vs MA 50d",
     "Volume Ratio 20d",
+    "Volatility 20d",
 ]
 
 TARGET_COLUMN = "Forward Return"
@@ -16,6 +16,62 @@ def build_features(
     history: pd.DataFrame,
     horizon: int = 20,
 ) -> pd.DataFrame:
+    """
+    Build six historical features using only information
+    available before the prediction date.
+    """
+    frames = []
+
+    for symbol, group in history.groupby("Symbol", sort=True):
+        group = group.sort_values("Date").copy()
+
+        close = group["Close"]
+        volume = group["Volume"].astype(float)
+
+        prior_close = close.shift(1)
+        prior_volume = volume.shift(1)
+
+        ma20 = prior_close.rolling(20).mean()
+        ma50 = prior_close.rolling(50).mean()
+
+        group["Return 5d"] = prior_close.pct_change(5)
+        group["Return 20d"] = prior_close.pct_change(20)
+
+        group["Price vs MA 50d"] = prior_close / ma50
+        group["MA 20d vs MA 50d"] = ma20 / ma50
+
+        group["Volume Ratio 20d"] = (
+            prior_volume
+            / volume.shift(2).rolling(20).mean().replace(0, np.nan)
+        )
+
+        group["Volatility 20d"] = (
+            close.pct_change().shift(1).rolling(20).std(ddof=0)
+        )
+
+        group[TARGET_COLUMN] = (
+            close.shift(-horizon) / close - 1
+        )
+
+        frames.append(group)
+
+    columns = [
+        "Date", "Symbol", "Close",
+        *FEATURE_COLUMNS, TARGET_COLUMN
+    ]
+
+    if not frames:
+        return pd.DataFrame(columns=columns)
+
+    table = pd.concat(frames, ignore_index=True)
+    table = table.replace([np.inf, -np.inf], np.nan)
+    table = table.dropna(subset=FEATURE_COLUMNS)
+
+    return (
+        table[columns]
+        .sort_values(["Date", "Symbol"])
+        .reset_index(drop=True)
+    )
     """
     Turn price/volume history into one feature row per (Date, Symbol).
     
