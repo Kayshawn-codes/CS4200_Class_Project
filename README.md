@@ -1,6 +1,11 @@
 
 # CS 4200 Artificial Intelligence Class Project
 
+## Teammates:
+- Kayshawn Williams
+- Kian Naderi
+- Nicholas Garcia
+
 ## Introduction
 
 This is our entry for the CS 4200 Artificial Intelligence Class Project. It is an application that reads stock history and news headlines, predicts expected stock returns, builds a goal portfolio, and finds a low-cost sequence of trades.
