@@ -1,7 +1,7 @@
 
 # CS 4200 Artificial Intelligence Class Project
 
-## Teammates:
+## Team:
 - Kayshawn Williams
 - Kian Naderi
 - Nicholas Garcia
